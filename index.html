@@ -13,7 +13,7 @@ input{user-select:text;-webkit-user-select:text;width:100%}
 #lobby{position:fixed;top:0;bottom:0;right:0;width:min(270px,55%);padding:12px;display:flex;flex-direction:column;gap:8px;overflow:auto;background:#1b1f26dd;border-left:3px solid #e8261c;touch-action:pan-y}
 .row{display:flex;gap:8px}.row>*{flex:1;min-width:0}
 #hud>div,#hud>button{position:fixed}
-.bar{top:10px;font-weight:700;text-shadow:0 1px 3px #000}
+.bar{white-space:pre;text-align:right;top:10px;font-weight:700;text-shadow:0 1px 3px #000}
 #cross{left:50%;top:50%;width:24px;height:24px;margin:-12px;border:2px solid #aab2bd;border-radius:50%;pointer-events:none;box-shadow:0 0 0 1px #600}
 #cross::after{content:'';position:absolute;left:8px;top:8px;width:4px;height:4px;border-radius:50%;background:#a33}
 #cross.lock{border-color:#ff1a1a;box-shadow:0 0 10px 2px #ff1a1a}#cross.lock::after{background:#ff1a1a}
@@ -28,6 +28,10 @@ input{user-select:text;-webkit-user-select:text;width:100%}
 <div>Nivel <b>1</b> de 100<br><small>ID: <span id="uid"></span></small></div>
 <input id="name" maxlength="14" aria-label="Nombre">
 <div class="row"><button id="gm" data-g="m">Masculino</button><button id="gf" data-g="f">Femenino</button></div>
+<div class="row"><button id="duel">Duelo</button><button id="duo">Dúo</button></div>
+<button id="match" class="red" style="font-size:19px">EMPAREJAR</button>
+<button id="bots">Jugar contra bots</button>
+<button id="cancel" class="hide">Cancelar</button>
 <button id="create" class="red">Crear sala</button>
 <div class="row"><input id="code" inputmode="numeric" maxlength="5" placeholder="Código"><button id="join">Unirse</button></div>
 <div id="msg" role="status">Juega con el celular en horizontal.</div>
@@ -199,54 +203,139 @@ function buildMap(){
 }
 
 // Red
-let code,role,other,room,playing=false,over=false,foe,foeData,seen=false,walls={},dmg={},lastShot=0,myShots=0,foeShots=null,lastSeen=0;
+let code,me,mode=load('mode')||'duel',room={},playing=false,over=false,walls={},dmg={},lastShot=0,myShots=0,waitT,ids=[];
+const ents={},seenShot={},gone={};
 const R=p=>ref(db,'salas/'+code+(p?'/'+p:''));
-const data=()=>({id:uid,name:$('name').value.trim()||'Comandante',g:gender,c:stance,x:pos.x,y:pos.y,z:pos.z,r:yaw});
 let stance=0;const eye=()=>[2.4,1.9,1][stance];
 const pos=new THREE.Vector3();let yaw=0,pitch=-.15,vy=0;
+const data=()=>({id:uid,name:$('name').value.trim()||'Comandante',g:gender,c:stance,x:pos.x,y:pos.y,z:pos.z,r:yaw});
 const say=t=>$('msg').textContent=t;
-async function start(host){
-  const lock=v=>['create','join','gm','gf','name'].forEach(k=>$(k).disabled=v);
-  try{
-    lock(true);say('Conectando…');
-    role=host?'h':'j';other=host?'j':'h';
-    code=host?String(10000+Math.random()*90000|0):$('code').value.trim();
-    pos.set(0,0,host?52:-52);yaw=host?Math.PI:0;
-    if(host){
-      if((await get(R())).exists())throw Error('Código ocupado, toca otra vez.');
-      await set(R('h'),data());
-    }else{
-      if(!/^\d{5}$/.test(code)||!(await get(R('h'))).exists())throw Error('Esa sala no existe.');
-      if(!(await runTransaction(R('j'),v=>v?undefined:data())).committed)throw Error('La sala está llena.');
-    }
-    onValue(ref(db,'.info/connected'),s=>{if(s.val()&&!over){onDisconnect(R(role)).remove();set(R(role),data())}});
-    say(host?'Sala '+code+'. Comparte el código y espera a tu rival.':'Entrando…');
-    onValue(R(),onRoom);
-  }catch(e){say(e.message);lock(false)}
+const team=i=>i[0]==='b'?1:(mode==='duo'?(i<'p2'?0:1):(i==='p0'?0:1));
+const hp=i=>Math.max(0,100-(dmg[i]||0));
+const dead=()=>playing&&hp(me)<=0;
+function spawn(i){
+  const t=team(i),x=i==='b0'?-4:i==='b1'?8:(+i[1]%2)*4;
+  return{x,y:0,z:t?-52:52,r:t?0:Math.PI,c:0};
 }
-$('create').onclick=()=>start(true);$('join').onclick=()=>start(false);
+function setMode(m){mode=m;save('mode',m);for(const k of['duel','duo'])$(k).classList.toggle('on',k===m)}
+$('duel').onclick=()=>setMode('duel');$('duo').onclick=()=>setMode('duo');setMode(mode);
+const lock=v=>['create','join','match','duel','duo','gm','gf','name'].forEach(k=>$(k).disabled=v);
+const newCode=()=>String(10000+Math.random()*90000|0);
+const cola=()=>ref(db,'cola/'+mode);
+const clearQueue=c=>runTransaction(cola(),v=>v===c?null:v);
+function enter(slot){
+  me=slot;const p=spawn(me);pos.set(p.x,0,p.z);yaw=p.r;
+}
+function listen(){
+  $('cancel').classList.remove('hide');
+  onValue(ref(db,'.info/connected'),s=>{if(s.val()&&!over){onDisconnect(R('p/'+me)).remove();set(R('p/'+me),data())}});
+  onValue(R(),onRoom);
+}
+async function makeRoom(){
+  code=newCode();
+  if((await get(R())).exists())throw Error('Código ocupado, toca otra vez.');
+  enter('p0');await set(R(),{m:mode,p:{p0:data()}});
+}
+async function joinRoom(c){
+  code=c;const v=(await get(R())).val();
+  if(!v?.p?.p0||v.g)return false;
+  setMode(v.m);
+  for(const slot of mode==='duo'?['p1','p2','p3']:['p1']){
+    enter(slot);
+    if((await runTransaction(R('p/'+slot),x=>x?undefined:data())).committed)return true;
+  }
+  return false;
+}
+async function guard(f){
+  try{lock(true);say('Conectando…');await f()}catch(e){say(e.message);lock(false)}
+}
+$('create').onclick=()=>guard(async()=>{await makeRoom();listen();say('Sala '+code+'. Comparte el código.')});
+$('join').onclick=()=>guard(async()=>{
+  const c=$('code').value.trim();
+  if(!/^\d{5}$/.test(c)||!await joinRoom(c))throw Error('Esa sala no existe o está llena.');
+  listen();say('Esperando jugadores…');
+});
+$('match').onclick=()=>guard(async()=>{
+  await makeRoom();
+  const c=(await runTransaction(cola(),v=>v||code)).snapshot.val();
+  if(c!==code){
+    await remove(R());
+    if(!await joinRoom(c)){await clearQueue(c);await makeRoom();await runTransaction(cola(),v=>v||code)}
+  }
+  if(me==='p0')onDisconnect(cola()).remove();
+  listen();say('Buscando jugador...');
+});
+const present=()=>Object.keys(room.p||{}).sort();
+async function go(){
+  if((await get(R('g'))).exists())return;
+  const h=present(),n=mode==='duo'?Math.min(2,4-h.length):2-h.length;
+  set(R('g'),[...h,...['b0','b1'].slice(0,Math.max(0,n))].join(','));
+}
+$('bots').onclick=async()=>{
+  if(!me){await guard(async()=>{await makeRoom();listen()})}
+  if(me){await new Promise(f=>setTimeout(f,300));go()}
+};
+$('cancel').onclick=async()=>{
+  over=true;await remove(R('p/'+me));
+  if(me==='p0'){await clearQueue(code);await remove(R())}
+  location.reload();
+};
+function makeBot(){
+  const g=robot('m'),blue=std(0x1686ff),gray=std(0x59616d);
+  g.traverse(o=>{if(o.material===red)o.material=blue;if(o.material===cream)o.material=gray});return g;
+}
+function startMatch(){
+  playing=true;clearTimeout(waitT);music?.forEach(o=>o.stop());music=null;
+  ids=room.g.split(',');buildMap();
+  for(const i of ids)if(i!==me){
+    const d=i[0]==='b'?{...spawn(i),name:'Bot '+(+i[1]+1)}:room.p?.[i]||spawn(i);
+    const g=i[0]==='b'?makeBot():robot(d.g||'m');g.position.set(d.x,d.y,d.z);
+    ents[i]={g,d,base:g.position.clone(),next:0,turn:0,until:0};
+  }
+  if(me==='p0'){onDisconnect(cola()).cancel();clearQueue(code)}
+  $('lobby').classList.add('hide');$('hud').classList.remove('hide');
+}
 function onRoom(s){
   if(over)return;
-  room=s.val()||{};const f=room[other];walls=room.w||{};dmg=room.d||{};
-  if(f){
-    foeData=f;lastSeen=Date.now();
-    if(!playing){
-      playing=true;music?.forEach(o=>o.stop());music=null;buildMap();foe=robot(f.g);foe.position.set(f.x,f.y,f.z);
-      $('lobby').classList.add('hide');$('hud').classList.remove('hide');
+  room=s.val()||{};walls=room.w||{};dmg=room.d||{};if(room.m)mode=room.m;
+  if(!playing){
+    const n=present().length;
+    if(!room.p?.p0){if(me!=='p0'){say('La sala se cerró.');$('cancel').click()}return}
+    if(room.g){
+      if(room.g.split(',').includes(me))startMatch();
+      return;
     }
-  }else if(playing)setTimeout(()=>{if(!over&&!room[other])finish('El rival salió')},6000);
-  syncWalls();
-  const total=(dmg.h||0)+(dmg.j||0)+Object.values(walls).reduce((n,w)=>n+10*(5-(w.hp??5)),0);
-  if(total>hits)sfx.hit();hits=total;
-  const hp=r=>Math.max(0,100-(dmg[r]||0));
-  if(playing&&f){
-    $('me').textContent=$('name').value+': '+hp(role);$('foe').textContent=f.name+': '+hp(other);
-    const sh=room.s&&room.s[other];
-    if(sh){if(sh.n!==foeShots){foe.userData.shot=performance.now();sfx.shot(near(sh.a[0],sh.a[2])*.8);tracer(new THREE.Vector3(...sh.a),new THREE.Vector3(...sh.b))}foeShots=sh.n}
-    if(hp(role)<=0)finish('Derrota');else if(hp(other)<=0)finish('¡Victoria!');
+    if(me==='p0'){
+      if(n>=(mode==='duo'?4:2))go();
+      else if(mode==='duo'&&n>=2){if(!waitT){waitT=setTimeout(go,15000);say('Faltan rivales: bots en 15 s…')}}
+      else{clearTimeout(waitT);waitT=0}
+    }
+    if(!playing)return;
   }
+  for(const i of ids){
+    if(i===me)continue;const e=ents[i];
+    const d=i[0]==='b'?room.b?.[i]:room.p?.[i];
+    if(d)Object.assign(e.d,d);
+    if(i[0]==='p'){
+      if(d){clearTimeout(gone[i]);gone[i]=0}
+      else if(!gone[i])gone[i]=setTimeout(()=>{if(over)return;if(i==='p0'&&ids.some(k=>k[0]==='b'))finish('El anfitrión salió');else update(R('d'),{[i]:100})},6000);
+    }
+    const sh=room.s?.[i];
+    if(sh&&sh.n!==seenShot[i]){seenShot[i]=sh.n;e.g.userData.shot=performance.now();sfx.shot(near(sh.a[0],sh.a[2])*.8);tracer(new THREE.Vector3(...sh.a),new THREE.Vector3(...sh.b))}
+  }
+  syncWalls();
+  const total=Object.values(dmg).reduce((a,b)=>a+b,0)+Object.values(walls).reduce((n,w)=>n+10*(5-(w.hp??5)),0);
+  if(total>hits)sfx.hit();hits=total;
+  $('me').textContent=$('name').value+': '+(hp(me)||'eliminado');
+  $('foe').textContent=ids.filter(i=>i!==me).map(i=>(team(i)===team(me)?'Aliado ':'')+ents[i].d.name+': '+hp(i)).join('\n');
+  if(ids.filter(i=>team(i)!==team(me)).every(i=>!hp(i)))finish('¡Victoria!');
+  else if(ids.filter(i=>team(i)===team(me)).every(i=>!hp(i)))finish('Derrota');
 }
-function finish(t){over=true;if(t==='¡Victoria!')sfx.win();else if(t==='Derrota')sfx.lose();$('result').textContent=t;$('end').classList.remove('hide');onDisconnect(R(role)).cancel();if(role==='h')setTimeout(()=>remove(R()),8000)}
+function finish(t){
+  if(over)return;over=true;if(t==='¡Victoria!')sfx.win();else if(t==='Derrota')sfx.lose();
+  $('result').textContent=t;$('end').classList.remove('hide');onDisconnect(R('p/'+me)).cancel();
+  if(me==='p0')setTimeout(()=>remove(R()),8000);
+}
 
 // Muros
 const wallMap={};
@@ -260,11 +349,11 @@ function syncWalls(){
   }
   $('wall').textContent='Muro '+(2-myWalls().length);
 }
-const myWalls=()=>Object.values(walls).filter(w=>w.o===role&&w.hp>0);
+const myWalls=()=>Object.values(walls).filter(w=>w.o===me&&w.hp>0);
 function placeWall(){
-  if(over||myWalls().length>=2)return;
+  if(over||dead()||myWalls().length>=2)return;
   const fx=Math.sin(yaw),fz=Math.cos(yaw);
-  set(R('w/'+role+Date.now()),{o:role,hp:5,x:pos.x+fx*2,z:pos.z+fz*2,wx:Math.abs(fz)>Math.abs(fx)});
+  set(R('w/'+me+Date.now()),{o:me,hp:5,x:pos.x+fx*2,z:pos.z+fz*2,wx:Math.abs(fz)>Math.abs(fx)});
 }
 
 // Disparo
@@ -273,26 +362,24 @@ function tracer(a,b){
   const l=new THREE.Line(new THREE.BufferGeometry().setFromPoints([a,b]),new THREE.LineBasicMaterial({color:0xffdd66}));
   scene.add(l);tracers.push({l,t:Date.now()+90});
 }
+const living=()=>Object.entries(ents).filter(([i])=>hp(i));
 function aim(){
   camera.updateMatrixWorld();ray.setFromCamera({x:0,y:0},camera);
   ray.near=camera.position.distanceTo(new THREE.Vector3(pos.x,pos.y+eye(),pos.z));ray.far=100;
-  const hit=ray.intersectObjects([...solids.map(o=>o.mesh),foe],true)[0];
-  let o=hit&&hit.object;while(o&&o!==foe)o=o.parent;
-  return{hit,onFoe:!!o};
+  const list=living(),hit=ray.intersectObjects([...solids.map(o=>o.mesh),...list.map(([,e])=>e.g)],true)[0];
+  let o=hit&&hit.object,target,wall;
+  while(o){const f=list.find(([,e])=>e.g===o);if(f)target=f[0];if(o.userData.wall)wall=o.userData.wall;o=o.parent}
+  return{hit,wall,target:target&&team(target)!==team(me)?target:null};
 }
 function shoot(){
-  if(over||Date.now()-lastShot<280)return;lastShot=Date.now();
+  if(over||dead()||Date.now()-lastShot<280)return;lastShot=Date.now();
   preview.userData.shot=performance.now();preview.position.copy(pos);pose(preview,yaw,stance,false,0);scene.updateMatrixWorld();
-  const hit=aim().hit;
+  const{hit,wall,target}=aim();
   const end=hit?hit.point:ray.ray.at(100,new THREE.Vector3());
   sfx.shot(1);const a=preview.userData.muzzle.getWorldPosition(new THREE.Vector3());tracer(a,end);
-  set(R('s/'+role),{n:++myShots+Date.now(),a:a.toArray(),b:end.toArray()});
-  let o=hit&&hit.object;
-  while(o){
-    if(o===foe){update(R('d'),{[other]:increment(10)});break}
-    if(o.userData.wall){update(R('w/'+o.userData.wall),{hp:increment(-1)});break}
-    o=o.parent;
-  }
+  set(R('s/'+me),{n:++myShots+Date.now(),a:a.toArray(),b:end.toArray()});
+  if(target)update(R('d'),{[target]:increment(10)});
+  if(wall)update(R('w/'+wall),{hp:increment(-1)});
 }
 
 // Controles
@@ -327,7 +414,31 @@ addEventListener('pointerup',up);addEventListener('pointercancel',up);
 
 // Bucle
 const over2d=(o,x,z)=>Math.abs(x-o.x)<o.w/2+.4&&Math.abs(z-o.z)<o.d/2+.4;
-const blocked=(x,z)=>solids.some(o=>over2d(o,x,z)&&pos.y<o.h-.2&&!over2d(o,pos.x,pos.z));
+const blocked=(x,z,p=pos)=>solids.some(o=>over2d(o,x,z)&&p.y<o.h-.2&&!over2d(o,p.x,p.z));
+function bots(t,dt){
+  for(const[id,e]of living()){
+    if(id[0]!=='b')continue;
+    const foes=ids.filter(i=>team(i)===0&&hp(i)).map(i=>({i,p:i===me?pos:ents[i].d}));
+    if(!foes.length)return;
+    const d=e.d,dist=f=>Math.hypot(f.p.x-d.x,f.p.z-d.z),f=foes.sort((a,b)=>dist(a)-dist(b))[0],l=dist(f);
+    const from=new THREE.Vector3(d.x,1.8,d.z),dir=new THREE.Vector3(f.p.x,f.p.y+1.3,f.p.z).sub(from),len=dir.length();
+    ray.set(from,dir.normalize());ray.near=0;ray.far=len;
+    const h=ray.intersectObjects(solids.map(o=>o.mesh),true)[0];
+    d.r=Math.atan2(f.p.x-d.x,f.p.z-d.z);
+    if(l>14||h){
+      const a=d.r+(t<e.until?e.turn:0),x=d.x+Math.sin(a)*3.2*dt,z=d.z+Math.cos(a)*3.2*dt;
+      if(!blocked(x,z,d)){d.x=x;d.z=z}else{e.turn=Math.random()<.5?1.6:-1.6;e.until=t+1200}
+    }
+    if(l<35&&t>e.next){
+      e.next=t+900+Math.random()*700;
+      let o=h&&h.object;while(o&&!o.userData.wall)o=o.parent;
+      const good=!h&&Math.random()<.45,end=h?h.point:new THREE.Vector3(f.p.x+(good?0:1.5),f.p.y+1.3,f.p.z);
+      set(R('s/'+id),{n:Date.now(),a:[d.x,1.6,d.z],b:end.toArray()});
+      if(good)update(R('d'),{[f.i]:increment(8)});
+      if(o)update(R('w/'+o.userData.wall),{hp:increment(-1)});
+    }
+  }
+}
 function pose(g,ry,c,moving,t){
   const u=g.userData,now=performance.now(),s=moving?Math.sin(t/110)*[.6,.4,.2][c]:0,kick=now-u.shot<90;
   g.rotation.set(c===2?Math.PI/2:0,ry,0);
@@ -349,20 +460,28 @@ renderer.setAnimationLoop(t=>{
     camera.position.set(0,2.2,5);camera.lookAt(0,1.3,0);
   }else{
     camera.clearViewOffset();
-    const fx=Math.sin(yaw),fz=Math.cos(yaw),moving=!over&&(mx||mz);
-    if(!over){
-      const dx=(-fz*mx-fx*mz)*[6,3,1.5][stance]*dt,dz=(fx*mx-fz*mz)*[6,3,1.5][stance]*dt;
+    const fx=Math.sin(yaw),fz=Math.cos(yaw),out=dead(),moving=!over&&!out&&(mx||mz);
+    if(!over&&!out){
+      const v=[6,3,1.5][stance]*dt,dx=(-fz*mx-fx*mz)*v,dz=(fx*mx-fz*mz)*v;
       if(!blocked(pos.x+dx,pos.z))pos.x+=dx;
       if(!blocked(pos.x,pos.z+dz))pos.z+=dz;
       const floor=Math.max(0,...solids.filter(o=>over2d(o,pos.x,pos.z)&&pos.y>=o.h-.25).map(o=>o.h));
       vy-=22*dt;pos.y+=vy*dt;if(pos.y<=floor){if(vy<-3)sfx.land();pos.y=floor;vy=0}
       if(firing)shoot();
-      if(t-sent>90){sent=t;update(R(role),{x:pos.x,y:pos.y,z:pos.z,r:yaw,c:stance})}
     }
-    preview.position.copy(pos);pose(preview,yaw,stance,moving,t);
-    const target=new THREE.Vector3(foeData.x,foeData.y,foeData.z),fc=foeData.c||0;
-    foe.userData.base=foe.userData.base||foe.position.clone();const fm=foe.userData.base.distanceTo(target)>.08;
-    foe.userData.base.lerp(target,Math.min(1,dt*14));foe.position.copy(foe.userData.base);pose(foe,foeData.r,fc,fm,t);
+    if(out){const m=living().find(([i])=>team(i)===team(me));if(m)pos.copy(m[1].g.position)}
+    if(!over){
+      if(me==='p0')bots(t,dt);
+      if(t-sent>90){
+        sent=t;if(!out)update(R('p/'+me),{x:pos.x,y:pos.y,z:pos.z,r:yaw,c:stance});
+        if(me==='p0')for(const[i,e]of living())if(i[0]==='b')update(R('b/'+i),{x:e.d.x,y:0,z:e.d.z,r:e.d.r});
+      }
+    }
+    preview.visible=!out;preview.position.copy(pos);pose(preview,yaw,stance,moving,t);
+    for(const[i,e]of Object.entries(ents)){
+      const target=new THREE.Vector3(e.d.x,e.d.y,e.d.z),fm=e.base.distanceTo(target)>.08;
+      e.base.lerp(target,Math.min(1,dt*14));e.g.position.copy(e.base);e.g.visible=hp(i)>0;pose(e.g,e.d.r,e.d.c||0,fm,t);
+    }
     // cámara sobre el hombro
     const head=new THREE.Vector3(pos.x-fz*.8,pos.y+eye(),pos.z+fx*.8);
     const dir=new THREE.Vector3(-fx*Math.cos(pitch),-Math.sin(pitch),-fz*Math.cos(pitch));
@@ -371,7 +490,7 @@ renderer.setAnimationLoop(t=>{
     camera.position.copy(head).addScaledVector(dir,h?Math.max(.3,h.distance-.2):4.5);
     camera.position.y=Math.max(.3,camera.position.y);
     camera.lookAt(head.addScaledVector(dir,-5));
-    scene.updateMatrixWorld();$('cross').classList.toggle('lock',!over&&aim().onFoe);
+    scene.updateMatrixWorld();$('cross').classList.toggle('lock',!over&&!dead()&&!!aim().target);
   }
   for(let i=tracers.length;i--;)if(Date.now()>tracers[i].t){scene.remove(tracers[i].l);tracers.splice(i,1)}
   renderer.render(scene,camera);
